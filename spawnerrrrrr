@@ -1,0 +1,220 @@
+-- ServerScript (ServerScriptService)
+-- Safe, authoritative pet spawn handler for a private Adopt-Me style project.
+-- Place this in ServerScriptService.
+-- Requirements:
+--  - ServerStorage.PetTemplates (Folder) containing pet model templates (each should have at least one BasePart)
+--  - ReplicatedStorage will be used to create Remotes: PetRemote (RemoteEvent), PetSpawned (RemoteEvent), GetAvailablePets (RemoteFunction)
+-- Behavior:
+--  - Clients call GetAvailablePets to get a validated list of pet names.
+--  - Clients call PetRemote:FireServer(petName) to request spawn.
+--  - Server validates, clones template, positions the pet in front of the player, adds a safe follow script,
+--    and calls PetSpawned:FireClient(player, petName, spawnCFrame) so the client can show visuals at the correct position.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Debris = game:GetService("Debris")
+
+-- Create / find remotes
+local function ensureRemote(name, className)
+    local r = ReplicatedStorage:FindFirstChild(name)
+    if r and r.ClassName == className then return r end
+    r = Instance.new(className)
+    r.Name = name
+    r.Parent = ReplicatedStorage
+    return r
+end
+
+local PetRemote = ensureRemote("PetRemote", "RemoteEvent")
+local PetSpawned = ensureRemote("PetSpawned", "RemoteEvent")
+local GetAvailablePets = ensureRemote("GetAvailablePets", "RemoteFunction")
+
+-- Templates folder
+local templatesFolder = ServerStorage:FindFirstChild("PetTemplates")
+if not templatesFolder then
+    templatesFolder = Instance.new("Folder")
+    templatesFolder.Name = "PetTemplates"
+    templatesFolder.Parent = ServerStorage
+    warn("[PetSpawner] No PetTemplates folder found in ServerStorage; created empty folder. Add your pet models there.")
+end
+
+-- Cooldown per-player to prevent spam/exploit attempts
+local COOLDOWN = 1.3
+local lastRequest = {}
+
+-- Utility: safe list of template names
+local function getTemplateNames()
+    local out = {}
+    for _, v in ipairs(templatesFolder:GetChildren()) do
+        if v:IsA("Model") or v:IsA("Folder") then
+            table.insert(out, v.Name)
+        end
+    end
+    return out
+end
+
+-- RemoteFunction: return validated names (server authoritative)
+GetAvailablePets.OnServerInvoke = function(player)
+    if not player then return {} end
+    return getTemplateNames()
+end
+
+-- Prepare clone and ensure primary part exists
+local function prepareClone(model)
+    local ok, clone = pcall(function() return model:Clone() end)
+    if not ok or not clone then return nil, "Failed to clone model" end
+
+    -- Ensure PrimaryPart exists; if not, set the first BasePart
+    if not clone.PrimaryPart then
+        for _, d in ipairs(clone:GetDescendants()) do
+            if d:IsA("BasePart") then
+                clone.PrimaryPart = d
+                break
+            end
+        end
+    end
+
+    return clone
+end
+
+-- Add a small server-side follow script (safe and lightweight)
+local function addServerFollow(petModel, ownerUserId)
+    -- Only add one script if already present
+    if petModel:FindFirstChild("ServerFollow") then return end
+
+    local s = Instance.new("Script")
+    s.Name = "ServerFollow"
+    s.Parent = petModel
+
+    s.Source = [[
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local pet = script.Parent
+local ownerUserId = pet:GetAttribute("OwnerUserId")
+local followOffset = Vector3.new(2, -1, -3)
+local lerpSpeed = 6
+
+local function getOwner()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.UserId == ownerUserId then return p end
+    end
+    return nil
+end
+
+local owner = getOwner()
+local conn
+conn = RunService.Heartbeat:Connect(function(dt)
+    if not owner or not owner.Character or not owner.Character:FindFirstChild("HumanoidRootPart") then
+        owner = getOwner()
+        return
+    end
+    if not pet.PrimaryPart then return end
+    local hrp = owner.Character.HumanoidRootPart
+    local targetCFrame = hrp.CFrame * CFrame.new(followOffset)
+    local current = pet.PrimaryPart.CFrame
+    pet:SetPrimaryPartCFrame(current:Lerp(targetCFrame, math.clamp(lerpSpeed * dt, 0, 1)))
+end)
+
+pet.AncestryChanged:Connect(function(_, parent)
+    if not parent and conn then conn:Disconnect() end
+end)
+]]
+
+    petModel:SetAttribute("OwnerUserId", ownerUserId)
+end
+
+-- Main spawn handler
+PetRemote.OnServerEvent:Connect(function(player, petName)
+    if not player or not player.Parent then return end
+
+    -- basic validation
+    if typeof(petName) ~= "string" then return end
+
+    -- cooldown
+    local now = tick()
+    if lastRequest[player.UserId] and now - lastRequest[player.UserId] < COOLDOWN then
+        return
+    end
+    lastRequest[player.UserId] = now
+
+    -- find template (case-insensitive fallback)
+    local template = templatesFolder:FindFirstChild(petName)
+    if not template then
+        for _, v in ipairs(templatesFolder:GetChildren()) do
+            if v.Name:lower() == tostring(petName):lower() then
+                template = v
+                break
+            end
+        end
+    end
+    if not template then
+        warn("[PetSpawner] Player requested unknown pet:", player.Name, petName)
+        return
+    end
+
+    -- clone & prepare
+    local petClone, err = prepareClone(template)
+    if not petClone then
+        warn("[PetSpawner] prepareClone failed:", err)
+        return
+    end
+
+    -- find spawn pos (in front of player if possible)
+    local spawnPos = Vector3.new(0, 5, 0)
+    if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+        local hrp = player.Character.HumanoidRootPart
+        spawnPos = (hrp.CFrame * CFrame.new(0, 0, -4)).p + Vector3.new(0, 2, 0)
+    else
+        local spawnLoc = workspace:FindFirstChild("SpawnLocation")
+        if spawnLoc and spawnLoc:IsA("BasePart") then
+            spawnPos = spawnLoc.Position + Vector3.new(0, 3, 0)
+        end
+    end
+
+    -- parent to workspace and set CFrame
+    petClone.Parent = workspace
+    if petClone.PrimaryPart then
+        petClone:SetPrimaryPartCFrame(CFrame.new(spawnPos))
+    else
+        -- position parts manually as best effort
+        for _, part in ipairs(petClone:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CFrame = CFrame.new(spawnPos)
+            end
+        end
+    end
+
+    -- mark ownership attributes
+    petClone:SetAttribute("OwnerUserId", player.UserId)
+    petClone:SetAttribute("PetTemplateName", template.Name)
+
+    -- temporarily disable collisions to avoid clip-through
+    for _, p in ipairs(petClone:GetDescendants()) do
+        if p:IsA("BasePart") then
+            p.CanCollide = false
+        end
+    end
+    delay(0.65, function()
+        for _, p in ipairs(petClone:GetDescendants()) do
+            if p:IsA("BasePart") then
+                p.CanCollide = true
+            end
+        end
+    end)
+
+    -- add follow
+    pcall(function()
+        addServerFollow(petClone, player.UserId)
+    end)
+
+    -- inform client for visuals: send petName and spawn CFrame (if PrimaryPart present)
+    local spawnCFrame = nil
+    if petClone.PrimaryPart then spawnCFrame = petClone.PrimaryPart.CFrame end
+    pcall(function()
+        PetSpawned:FireClient(player, template.Name, spawnCFrame)
+    end)
+
+    -- optional cleanup: if you want temporary pets, you can use Debris:AddItem(petClone, seconds)
+    -- Debris:AddItem(petClone, 300)
+end)
